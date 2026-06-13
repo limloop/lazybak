@@ -5,10 +5,11 @@
 # ============================================
 # A flexible backup utility that creates compressed archives
 # of specified directories, tracks changes via metadata fingerprints,
-# performs automatic cleanup of old backups, and verifies integrity.
+# performs automatic cleanup of old backups (by count, not age),
+# and verifies integrity with interactive repair options.
 #
 # Designed for cron/automated usage but supports interactive modes
-# for status checks, integrity verification, and manual control.
+# for status checks, integrity verification, and manual cleanup.
 # ============================================
 
 set -o pipefail
@@ -17,7 +18,7 @@ set -o pipefail
 # Configuration
 # ============================================
 BACKUP_ROOT="/path/to/your/backups"     # Root directory for all backups
-KEEP_DAYS=14                            # Retention period in days
+MAX_BACKUPS=5                           # Maximum number of backups per target
 LOG_FILE="$BACKUP_ROOT/backup.log"      # Log file location
 
 # Backup targets: "NAME"="/path/to/source"
@@ -103,18 +104,26 @@ has_changes() {
     fi
 }
 
-# Remove backups older than KEEP_DAYS
+# Remove old backups exceeding MAX_BACKUPS limit
+# Archives are sorted by name (timestamp format ensures chronological order)
+# Oldest archives are removed first to maintain the limit
 cleanup_old_backups() {
     local backup_dir="$1"
     local name="$2"
+    local max_backups="$3"
     local deleted_count=0
     
-    # Find archives older than retention period
-    local old_archives=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f -mtime +$KEEP_DAYS 2>/dev/null)
+    # Collect all archives sorted by name (timestamp-based naming)
+    local archives=($(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort))
+    local total_archives=${#archives[@]}
     
-    if [ -n "$old_archives" ]; then
-        while IFS= read -r archive; do
-            [ -z "$archive" ] && continue
+    # Remove oldest archives if limit exceeded
+    if [ $total_archives -gt $max_backups ]; then
+        local to_delete=$((total_archives - max_backups))
+        
+        # Delete the first N archives (oldest due to sort order)
+        for ((i=0; i<to_delete; i++)); do
+            local archive="${archives[$i]}"
             
             # Remove both archive and its checksum file
             local md5_file="${archive%.tar.gz}.md5"
@@ -122,20 +131,21 @@ cleanup_old_backups() {
             
             if [ $? -eq 0 ]; then
                 deleted_count=$((deleted_count + 1))
+                log "🗑️  $name: Removed old archive $(basename "$archive")"
             else
                 log_warn "$name: Failed to remove $(basename "$archive")"
             fi
-        done <<< "$old_archives"
+        done
         
         if [ $deleted_count -gt 0 ]; then
-            log "🗑️  $name: Removed $deleted_count old backup(s)"
-            echo -e "  ${YELLOW}🗑️  Cleaned up $deleted_count old backup(s)${NC}"
+            echo -e "  ${YELLOW}🗑️  Cleaned up $deleted_count old backup(s) (keeping $MAX_BACKUPS)${NC}"
+            log "🗑️  $name: Removed $deleted_count old backup(s), retained $MAX_BACKUPS"
         fi
     fi
 }
 
 # Create a backup for a single target
-# Steps: check for changes → create archive → save checksum → update symlinks
+# Steps: check for changes → create archive → save checksum → update symlinks → cleanup
 backup_target() {
     local name="$1"
     local source_path="$2"
@@ -207,10 +217,92 @@ backup_target() {
     
     log_info "$name: Created archive $archive_size (source: $source_size_hr)"
     
-    # Remove expired backups
-    cleanup_old_backups "$backup_dir" "$name"
+    # Remove backups exceeding the limit
+    cleanup_old_backups "$backup_dir" "$name" "$MAX_BACKUPS"
     
     return 0
+}
+
+# ============================================
+# Interactive Cleanup Functions
+# ============================================
+
+# Interactive menu for handling problematic and excess backup files
+# Allows users to selectively remove corrupted or excessive archives
+interactive_cleanup() {
+    local problem_files=("$@")
+    
+    if [ ${#problem_files[@]} -eq 0 ]; then
+        return 1
+    fi
+    
+    echo -e "\n${YELLOW}🔧 Found ${#problem_files[@]} problematic file(s)${NC}"
+    echo -e "${YELLOW}What would you like to do?${NC}"
+    echo "  1) Remove all problematic files"
+    echo "  2) Select files to remove"
+    echo "  3) Skip (do nothing)"
+    echo "  4) Remove ALL old backups (keep only latest $MAX_BACKUPS for each target)"
+    read -p "Choose an action [1-4]: " action
+    
+    case $action in
+        1)
+            # Remove all identified problematic files
+            local deleted=0
+            for file in "${problem_files[@]}"; do
+                echo -e "  ${RED}Removing: $(basename "$file")${NC}"
+                rm -f "$file" "${file%.tar.gz}.md5" 2>/dev/null
+                if [ $? -eq 0 ]; then
+                    deleted=$((deleted + 1))
+                    log "🗑️  Removed problematic file: $file"
+                fi
+            done
+            echo -e "${GREEN}✅ Removed $deleted file(s)${NC}"
+            log "Removed $deleted problematic file(s)"
+            ;;
+        2)
+            # Selective removal - user picks specific files
+            echo -e "\n${YELLOW}Select files to remove (enter numbers separated by spaces):${NC}"
+            local i=1
+            for file in "${problem_files[@]}"; do
+                local size=$(du -h "$file" 2>/dev/null | cut -f1)
+                echo "  $i) $(basename "$file") ($size)"
+                i=$((i + 1))
+            done
+            read -p "Numbers to remove: " numbers
+            
+            local deleted=0
+            for num in $numbers; do
+                if [ "$num" -ge 1 ] && [ "$num" -le ${#problem_files[@]} ]; then
+                    local idx=$((num - 1))
+                    local file="${problem_files[$idx]}"
+                    echo -e "  ${RED}Removing: $(basename "$file")${NC}"
+                    rm -f "$file" "${file%.tar.gz}.md5" 2>/dev/null
+                    if [ $? -eq 0 ]; then
+                        deleted=$((deleted + 1))
+                        log "🗑️  Selectively removed: $file"
+                    fi
+                fi
+            done
+            echo -e "${GREEN}✅ Selectively removed $deleted file(s)${NC}"
+            ;;
+        3)
+            echo -e "${BLUE}ℹ️  Skipping cleanup${NC}"
+            ;;
+        4)
+            # Force cleanup of all targets to MAX_BACKUPS limit
+            echo -e "\n${YELLOW}🗑️  Cleaning all old backups (keeping latest $MAX_BACKUPS per target)...${NC}"
+            for backup_dir in "$BACKUP_ROOT"/*/; do
+                [ ! -d "$backup_dir" ] && continue
+                local target_name=$(basename "$backup_dir")
+                cleanup_old_backups "$backup_dir" "$target_name" "$MAX_BACKUPS"
+            done
+            echo -e "${GREEN}✅ Cleanup complete${NC}"
+            log "Performed full cleanup of old backups"
+            ;;
+        *)
+            echo -e "${RED}Invalid choice, skipping${NC}"
+            ;;
+    esac
 }
 
 # ============================================
@@ -218,10 +310,14 @@ backup_target() {
 # ============================================
 
 # Verify integrity of all backup archives using their MD5 checksums
+# Also detects backups exceeding the MAX_BACKUPS limit
+# Offers interactive cleanup for corrupted or excessive archives
 verify_backups() {
     local has_errors=0
     local total_archives=0
     local ok_archives=0
+    local problem_files=()
+    local excess_files=()
     
     echo -e "\n${BLUE}🔍 Verifying backup integrity...${NC}"
     log "Starting integrity verification"
@@ -232,11 +328,29 @@ verify_backups() {
         local name=$(basename "$backup_dir")
         local target_ok=0
         local target_total=0
+        local target_problems=()
+        local target_excess=()
         
         echo -e "\n${YELLOW}📁 $name:${NC}"
         
-        # Verify each archive in the backup directory
-        while IFS= read -r archive; do
+        # Collect all archives sorted by name
+        local archives=($(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort))
+        
+        # Check if backup count exceeds the limit
+        if [ ${#archives[@]} -gt $MAX_BACKUPS ]; then
+            local excess_count=$((${#archives[@]} - $MAX_BACKUPS))
+            echo -e "  ${YELLOW}⚠️  Backup limit exceeded: ${#archives[@]}/$MAX_BACKUPS (+$excess_count)${NC}"
+            
+            # Mark oldest archives as excessive
+            for ((i=0; i<excess_count; i++)); do
+                excess_files+=("${archives[$i]}")
+                target_excess+=("${archives[$i]}")
+                echo -e "  ${YELLOW}📌 Excess: $(basename "${archives[$i]}")${NC}"
+            done
+        fi
+        
+        # Verify integrity of each archive
+        for archive in "${archives[@]}"; do
             [ -z "$archive" ] && continue
             
             target_total=$((target_total + 1))
@@ -249,6 +363,8 @@ verify_backups() {
                 echo -e "  ${RED}❌ $archive_name - Missing checksum file${NC}"
                 log_error "$name: $archive_name - Missing MD5 file"
                 has_errors=1
+                problem_files+=("$archive")
+                target_problems+=("$archive")
                 continue
             fi
             
@@ -265,11 +381,15 @@ verify_backups() {
                 echo -e "     Got:      $actual_hash"
                 log_error "$name: $archive_name - Hash mismatch (corrupted)"
                 has_errors=1
+                problem_files+=("$archive")
+                target_problems+=("$archive")
             fi
-        done < <(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort)
+        done
         
         if [ $target_total -gt 0 ]; then
-            echo -e "  ${BLUE}📊 Result: $target_ok/$target_total valid${NC}"
+            local status_icon="✅"
+            [ ${#target_problems[@]} -gt 0 ] && status_icon="⚠️"
+            echo -e "  ${BLUE}📊 Result: $target_ok/$target_total valid $status_icon${NC}"
         else
             echo -e "  ${BLUE}📭 No archives found${NC}"
         fi
@@ -277,18 +397,44 @@ verify_backups() {
     
     echo ""
     
-    if [ $has_errors -eq 0 ]; then
-        echo -e "${GREEN}🎉 All backups are valid! ($ok_archives/$total_archives)${NC}"
+    # Merge problematic and excess files for cleanup
+    local all_cleanup_files=()
+    all_cleanup_files=("${problem_files[@]}" "${excess_files[@]}")
+    
+    # Remove duplicates from the combined list
+    local unique_files=()
+    declare -A seen
+    for file in "${all_cleanup_files[@]}"; do
+        if [ ! "${seen[$file]}" ]; then
+            unique_files+=("$file")
+            seen[$file]=1
+        fi
+    done
+    
+    # Display summary and offer cleanup if issues found
+    if [ $has_errors -eq 0 ] && [ ${#excess_files[@]} -eq 0 ]; then
+        echo -e "${GREEN}🎉 All backups are valid and within limits! ($ok_archives/$total_archives)${NC}"
         log "Verification passed: $ok_archives/$total_archives valid"
     else
-        echo -e "${RED}⚠️  Integrity issues detected! ($ok_archives/$total_archives)${NC}"
-        log "Verification failed: $ok_archives/$total_archives valid"
+        if [ $has_errors -ne 0 ]; then
+            echo -e "${RED}⚠️  Corrupted backups detected!${NC}"
+        fi
+        if [ ${#excess_files[@]} -gt 0 ]; then
+            echo -e "${YELLOW}📌 Backups exceeding limit ($MAX_BACKUPS) found!${NC}"
+        fi
+        
+        # Offer interactive cleanup for identified issues
+        if [ ${#unique_files[@]} -gt 0 ]; then
+            echo -e "\n${YELLOW}💡 Cleanup is recommended for problematic and excess files${NC}"
+            interactive_cleanup "${unique_files[@]}"
+        fi
     fi
     
     return $has_errors
 }
 
 # Display current backup status for all targets
+# Shows latest backup info, sync status, archive counts, and limit compliance
 show_status() {
     local total_size=0
     
@@ -340,9 +486,23 @@ show_status() {
             echo -e "    ${BLUE}📭 No backups yet${NC}"
         fi
         
-        # Count total archives
+        # Count total archives and check limit compliance
         local archive_count=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" 2>/dev/null | wc -l)
-        echo -e "    📑 Total archives: $archive_count"
+        local limit_status=""
+        if [ $archive_count -gt $MAX_BACKUPS ]; then
+            limit_status=" ${YELLOW}⚠️ EXCEEDS LIMIT!${NC}"
+        fi
+        echo -e "    📑 Total archives: $archive_count (max: $MAX_BACKUPS)$limit_status"
+        
+        # Show date range of available backups
+        if [ $archive_count -gt 0 ]; then
+            local oldest=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort | head -n1)
+            local newest=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort | tail -n1)
+            
+            if [ -n "$oldest" ] && [ -n "$newest" ]; then
+                echo -e "    📆 Range: $(basename "$oldest" .tar.gz) — $(basename "$newest" .tar.gz)"
+            fi
+        fi
     done
     
     local total_size_hr=$(numfmt --to=iec "$total_size" 2>/dev/null || echo "$total_size bytes")
@@ -371,33 +531,55 @@ main() {
             show_status
             exit 0
             ;;
+        --cleanup|-c)
+            # Force cleanup of all targets to MAX_BACKUPS limit
+            echo -e "${BLUE}🗑️  Forcing cleanup of old backups...${NC}"
+            for backup_dir in "$BACKUP_ROOT"/*/; do
+                [ ! -d "$backup_dir" ] && continue
+                local target_name=$(basename "$backup_dir")
+                cleanup_old_backups "$backup_dir" "$target_name" "$MAX_BACKUPS"
+            done
+            echo -e "${GREEN}✅ Cleanup complete${NC}"
+            exit 0
+            ;;
         --help|-h)
             cat << 'EOF'
 Usage: backup.sh [OPTION]
 
-A smart incremental backup system with change detection and integrity verification.
+A smart incremental backup system with change detection, integrity verification,
+and automatic cleanup by backup count.
 
 Options:
-  --verify, -v   Verify integrity of all backup archives
+  --verify, -v   Verify integrity of all backup archives (with interactive repair)
   --status, -s   Show backup status and sync information
+  --cleanup, -c  Force removal of old backups exceeding the limit
   --help, -h     Display this help message
 
 Without arguments: Run automatic backup (silent mode, suitable for cron)
 
 Configuration:
-  Edit BACKUP_ROOT, KEEP_DAYS, and BACKUP_TARGETS at the top of the script.
+  Edit BACKUP_ROOT, MAX_BACKUPS, and BACKUP_TARGETS at the top of the script.
+
+Features:
+  - Metadata-based change detection (fast, no full file hashing)
+  - Compressed tar.gz archives with MD5 integrity checksums
+  - Automatic cleanup: keeps only the latest N backups per target
+  - Interactive verification: detect and remove corrupted/excess backups
+  - Symlinks to latest backup for easy access
+  - Comprehensive logging with timestamps
 
 Examples:
   backup.sh              # Run all backups
   backup.sh --status     # Check backup status
-  backup.sh --verify     # Verify backup integrity
+  backup.sh --verify     # Verify integrity and clean up issues
+  backup.sh --cleanup    # Force cleanup of old backups
   0 2 * * * /path/to/backup.sh  # Cron: daily at 2 AM
 EOF
             exit 0
             ;;
         *)
             # Automatic mode (for cron/systemd timers)
-            log "🚀 Starting automatic backup"
+            log "🚀 Starting automatic backup (max backups: $MAX_BACKUPS)"
             
             local success_count=0
             local total_count=${#BACKUP_TARGETS[@]}

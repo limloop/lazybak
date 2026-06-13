@@ -25,13 +25,13 @@
 
 1. **Скачайте скрипт**
    ```bash
-   curl -O https://raw.githubusercontent.com/limloop/lazybak/main/backup.sh
-   chmod +x backup.sh
+   curl -O https://raw.githubusercontent.com/limloop/lazybak/main/backup_ru.sh
+   chmod +x backup_ru.sh
    ```
 
 2. **Настройте цели резервного копирования**
 
-   Отредактируйте секцию конфигурации в начале `backup.sh`:
+   Отредактируйте секцию конфигурации в начале `backup_ru.sh`:
    ```bash
    BACKUP_ROOT="/mnt/backups"    # Куда сохранять бэкапы
    KEEP_DAYS=14                   # Как долго хранить бэкапы
@@ -45,35 +45,35 @@
 
 3. **Запустите первый бэкап**
    ```bash
-   ./backup.sh
+   ./backup_ru.sh
    ```
 
 ## 📖 Использование
 
 ### Автоматическое резервное копирование (по умолчанию)
 ```bash
-./backup.sh
+./backup_ru.sh
 ```
 Молча проверяет все настроенные цели и создаёт бэкапы только при обнаружении изменений. Идеально для заданий cron.
 
 ### Проверка статуса
 ```bash
-./backup.sh --status
-# или: ./backup.sh -s
+./backup_ru.sh --status
+# или: ./backup_ru.sh -s
 ```
 Отображает статистику бэкапов, даты последних архивов, размеры и синхронизированы ли источники.
 
 ### Проверка целостности
 ```bash
-./backup.sh --verify
-# или: ./backup.sh -v
+./backup_ru.sh --verify
+# или: ./backup_ru.sh -v
 ```
 Проверяет все архивы бэкапов на соответствие их MD5-хешам, чтобы убедиться в отсутствии повреждений.
 
 ### Справка
 ```bash
-./backup.sh --help
-# или: ./backup.sh -h
+./backup_ru.sh --help
+# или: ./backup_ru.sh -h
 ```
 
 ## ⏰ Автоматизация с помощью Cron
@@ -81,10 +81,10 @@
 Добавьте в crontab (`crontab -e`):
 ```bash
 # Запуск ежедневно в 2:00
-0 2 * * * /home/user/backup.sh
+0 2 * * * /home/user/backup_ru.sh
 
 # Запуск каждые 6 часов с логированием
-0 */6 * * * /home/user/backup.sh >> /var/log/backup-cron.log 2>&1
+0 */6 * * * /home/user/backup_ru.sh >> /var/log/backup-cron.log 2>&1
 ```
 
 С таймером systemd:
@@ -95,7 +95,7 @@ Description=Smart backup service
 
 [Service]
 Type=oneshot
-ExecStart=/home/user/backup.sh
+ExecStart=/home/user/backup_ru.sh
 User=user
 ```
 
@@ -196,10 +196,10 @@ declare -A BACKUP_TARGETS=(
 
 ```bash
 # Ручная проверка
-./backup.sh --verify
+./backup_ru.sh --verify
 
 # Автоматическая ежемесячная проверка в cron
-0 0 1 * * /home/user/backup.sh --verify >> /var/log/backup-verify.log 2>&1
+0 0 1 * * /home/user/backup_ru.sh --verify >> /var/log/backup-verify.log 2>&1
 ```
 
 Скрипт сообщит:
@@ -249,13 +249,13 @@ A lightweight, dependency-free backup script for Linux that intelligently create
 
 1. **Download the script**
    ```bash
-   curl -O https://raw.githubusercontent.com/limloop/lazybak/main/backup.sh
-   chmod +x backup.sh
+   curl -O https://raw.githubusercontent.com/limloop/lazybak/main/backup_en.sh
+   chmod +x backup_en.sh
    ```
 
 2. **Configure your backup targets**
    
-   Edit the configuration section at the top of `backup.sh`:
+   Edit the configuration section at the top of `backup_en.sh`:
    ```bash
    BACKUP_ROOT="/mnt/backups"    # Where to store backups
    KEEP_DAYS=14                   # How long to keep backups
@@ -269,35 +269,35 @@ A lightweight, dependency-free backup script for Linux that intelligently create
 
 3. **Run your first backup**
    ```bash
-   ./backup.sh
+   ./backup_en.sh
    ```
 
 ## 📖 Usage
 
 ### Automatic Backup (Default)
 ```bash
-./backup.sh
+./backup_en.sh
 ```
 Silently checks all configured targets and creates backups only when changes are detected. Perfect for cron jobs.
 
 ### Check Status
 ```bash
-./backup.sh --status
-# or: ./backup.sh -s
+./backup_en.sh --status
+# or: ./backup_en.sh -s
 ```
 Displays backup statistics, latest archive dates, sizes, and whether sources are in sync.
 
 ### Verify Integrity
 ```bash
-./backup.sh --verify
-# or: ./backup.sh -v
+./backup_en.sh --verify
+# or: ./backup_en.sh -v
 ```
 Checks all backup archives against their MD5 checksums to ensure nothing is corrupted.
 
 ### Help
 ```bash
-./backup.sh --help
-# or: ./backup.sh -h
+./backup_en.sh --help
+# or: ./backup_en.sh -h
 ```
 
 ## ⏰ Automation with Cron
@@ -305,10 +305,10 @@ Checks all backup archives against their MD5 checksums to ensure nothing is corr
 Add to your crontab (`crontab -e`):
 ```bash
 # Run daily at 2:00 AM
-0 2 * * * /home/user/backup.sh
+0 2 * * * /home/user/backup_en.sh
 
 # Run every 6 hours with logging
-0 */6 * * * /home/user/backup.sh >> /var/log/backup-cron.log 2>&1
+0 */6 * * * /home/user/backup_en.sh >> /var/log/backup-cron.log 2>&1
 ```
 
 With systemd timer:
@@ -319,7 +319,7 @@ Description=Smart backup service
 
 [Service]
 Type=oneshot
-ExecStart=/home/user/backup.sh
+ExecStart=/home/user/backup_en.sh
 User=user
 ```
 
@@ -420,10 +420,10 @@ Regular verification prevents silent data corruption:
 
 ```bash
 # Manual check
-./backup.sh --verify
+./backup_en.sh --verify
 
 # Monthly automated check in cron
-0 0 1 * * /home/user/backup.sh --verify >> /var/log/backup-verify.log 2>&1
+0 0 1 * * /home/user/backup_en.sh --verify >> /var/log/backup-verify.log 2>&1
 ```
 
 The script will report:

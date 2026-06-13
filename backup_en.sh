@@ -1,8 +1,9 @@
 #!/bin/bash
+
 set -o pipefail
 
-BACKUP_ROOT="/home/arsen/Загрузки"
-KEEP_DAYS=14
+BACKUP_ROOT="/path/to/your/backups"
+MAX_BACKUPS=5
 LOG_FILE="$BACKUP_ROOT/backup.log"
 
 declare -A BACKUP_TARGETS=(
@@ -17,19 +18,42 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"; }
-log_error() { log "ERROR: $1"; echo -e "${RED}❌ $1${NC}"; }
-log_info() { log "INFO: $1"; echo -e "${GREEN}✅ $1${NC}"; }
-log_warn() { log "WARN: $1"; echo -e "${YELLOW}⚠️  $1${NC}"; }
-log_status() { log "$1"; echo -e "${BLUE}📊 $1${NC}"; }
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
+}
+
+log_error() {
+    log "ERROR: $1"
+    echo -e "${RED}❌ $1${NC}"
+}
+
+log_info() {
+    log "INFO: $1"
+    echo -e "${GREEN}✅ $1${NC}"
+}
+
+log_warn() {
+    log "WARN: $1"
+    echo -e "${YELLOW}⚠️  $1${NC}"
+}
+
+log_status() {
+    log "$1"
+    echo -e "${BLUE}📊 $1${NC}"
+}
 
 get_dir_fingerprint() {
     local dir="$1"
+    
     if [ ! -d "$dir" ]; then
         echo "none"
         return
     fi
-    find "$dir" -type f -printf "%p|%s|%T@\n" 2>/dev/null | sort | md5sum | cut -d' ' -f1
+    
+    find "$dir" -type f -printf "%p|%s|%T@\n" 2>/dev/null | \
+        sort | \
+        md5sum | \
+        cut -d' ' -f1
 }
 
 has_changes() {
@@ -37,7 +61,9 @@ has_changes() {
     local source_path="$2"
     local backup_dir="$BACKUP_ROOT/$name"
     local fingerprint_file="$backup_dir/.fingerprint"
+    
     local current_fingerprint=$(get_dir_fingerprint "$source_path")
+    
     if [ -f "$fingerprint_file" ]; then
         local last_fingerprint=$(cat "$fingerprint_file")
         [ "$current_fingerprint" != "$last_fingerprint" ]
@@ -49,22 +75,31 @@ has_changes() {
 cleanup_old_backups() {
     local backup_dir="$1"
     local name="$2"
+    local max_backups="$3"
     local deleted_count=0
-    local old_archives=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f -mtime +$KEEP_DAYS 2>/dev/null)
-    if [ -n "$old_archives" ]; then
-        while IFS= read -r archive; do
-            [ -z "$archive" ] && continue
+    
+    local archives=($(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort))
+    local total_archives=${#archives[@]}
+    
+    if [ $total_archives -gt $max_backups ]; then
+        local to_delete=$((total_archives - max_backups))
+        
+        for ((i=0; i<to_delete; i++)); do
+            local archive="${archives[$i]}"
             local md5_file="${archive%.tar.gz}.md5"
             rm -f "$archive" "$md5_file" 2>/dev/null
+            
             if [ $? -eq 0 ]; then
                 deleted_count=$((deleted_count + 1))
+                log "🗑️  $name: Removed old archive $(basename "$archive")"
             else
                 log_warn "$name: Failed to remove $(basename "$archive")"
             fi
-        done <<< "$old_archives"
+        done
+        
         if [ $deleted_count -gt 0 ]; then
-            log "🗑️  $name: Removed $deleted_count old backup(s)"
-            echo -e "  ${YELLOW}🗑️  Cleaned up $deleted_count old backup(s)${NC}"
+            echo -e "  ${YELLOW}🗑️  Cleaned up $deleted_count old backup(s) (keeping $MAX_BACKUPS)${NC}"
+            log "🗑️  $name: Removed $deleted_count old backup(s), retained $MAX_BACKUPS"
         fi
     fi
 }
@@ -72,7 +107,9 @@ cleanup_old_backups() {
 backup_target() {
     local name="$1"
     local source_path="$2"
+    
     source_path=$(realpath -s "$source_path" 2>/dev/null || echo "$source_path")
+    
     local backup_dir="$BACKUP_ROOT/$name"
     local timestamp=$(date +%Y-%m-%d_%H-%M-%S)
     local archive="$backup_dir/${timestamp}.tar.gz"
@@ -113,36 +150,135 @@ backup_target() {
     
     md5sum "$archive" | cut -d' ' -f1 > "$md5_file"
     get_dir_fingerprint "$source_path" > "$fingerprint_file"
+    
     ln -snf "$(basename "$archive")" "$latest_link"
     ln -snf "$(basename "$md5_file")" "$backup_dir/latest.md5"
+    
     echo "$source_path" > "$backup_dir/.source_path"
     
     local archive_size=$(du -h "$archive" | cut -f1)
     local source_size_hr=$(numfmt --to=iec "$source_size" 2>/dev/null || echo "$source_size bytes")
+    
     log_info "$name: Created archive $archive_size (source: $source_size_hr)"
-    cleanup_old_backups "$backup_dir" "$name"
+    
+    cleanup_old_backups "$backup_dir" "$name" "$MAX_BACKUPS"
+    
     return 0
+}
+
+interactive_cleanup() {
+    local problem_files=("$@")
+    
+    if [ ${#problem_files[@]} -eq 0 ]; then
+        return 1
+    fi
+    
+    echo -e "\n${YELLOW}🔧 Found ${#problem_files[@]} problematic file(s)${NC}"
+    echo -e "${YELLOW}What would you like to do?${NC}"
+    echo "  1) Remove all problematic files"
+    echo "  2) Select files to remove"
+    echo "  3) Skip (do nothing)"
+    echo "  4) Remove ALL old backups (keep only latest $MAX_BACKUPS for each target)"
+    read -p "Choose an action [1-4]: " action
+    
+    case $action in
+        1)
+            local deleted=0
+            for file in "${problem_files[@]}"; do
+                echo -e "  ${RED}Removing: $(basename "$file")${NC}"
+                rm -f "$file" "${file%.tar.gz}.md5" 2>/dev/null
+                if [ $? -eq 0 ]; then
+                    deleted=$((deleted + 1))
+                    log "🗑️  Removed problematic file: $file"
+                fi
+            done
+            echo -e "${GREEN}✅ Removed $deleted file(s)${NC}"
+            log "Removed $deleted problematic file(s)"
+            ;;
+        2)
+            echo -e "\n${YELLOW}Select files to remove (enter numbers separated by spaces):${NC}"
+            local i=1
+            for file in "${problem_files[@]}"; do
+                local size=$(du -h "$file" 2>/dev/null | cut -f1)
+                echo "  $i) $(basename "$file") ($size)"
+                i=$((i + 1))
+            done
+            read -p "Numbers to remove: " numbers
+            
+            local deleted=0
+            for num in $numbers; do
+                if [ "$num" -ge 1 ] && [ "$num" -le ${#problem_files[@]} ]; then
+                    local idx=$((num - 1))
+                    local file="${problem_files[$idx]}"
+                    echo -e "  ${RED}Removing: $(basename "$file")${NC}"
+                    rm -f "$file" "${file%.tar.gz}.md5" 2>/dev/null
+                    if [ $? -eq 0 ]; then
+                        deleted=$((deleted + 1))
+                        log "🗑️  Selectively removed: $file"
+                    fi
+                fi
+            done
+            echo -e "${GREEN}✅ Selectively removed $deleted file(s)${NC}"
+            ;;
+        3)
+            echo -e "${BLUE}ℹ️  Skipping cleanup${NC}"
+            ;;
+        4)
+            echo -e "\n${YELLOW}🗑️  Cleaning all old backups (keeping latest $MAX_BACKUPS per target)...${NC}"
+            for backup_dir in "$BACKUP_ROOT"/*/; do
+                [ ! -d "$backup_dir" ] && continue
+                local target_name=$(basename "$backup_dir")
+                cleanup_old_backups "$backup_dir" "$target_name" "$MAX_BACKUPS"
+            done
+            echo -e "${GREEN}✅ Cleanup complete${NC}"
+            log "Performed full cleanup of old backups"
+            ;;
+        *)
+            echo -e "${RED}Invalid choice, skipping${NC}"
+            ;;
+    esac
 }
 
 verify_backups() {
     local has_errors=0
     local total_archives=0
     local ok_archives=0
+    local problem_files=()
+    local excess_files=()
     
     echo -e "\n${BLUE}🔍 Verifying backup integrity...${NC}"
     log "Starting integrity verification"
     
     for backup_dir in "$BACKUP_ROOT"/*/; do
         [ ! -d "$backup_dir" ] && continue
+        
         local name=$(basename "$backup_dir")
         local target_ok=0
         local target_total=0
+        local target_problems=()
+        local target_excess=()
+        
         echo -e "\n${YELLOW}📁 $name:${NC}"
         
-        while IFS= read -r archive; do
+        local archives=($(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort))
+        
+        if [ ${#archives[@]} -gt $MAX_BACKUPS ]; then
+            local excess_count=$((${#archives[@]} - $MAX_BACKUPS))
+            echo -e "  ${YELLOW}⚠️  Backup limit exceeded: ${#archives[@]}/$MAX_BACKUPS (+$excess_count)${NC}"
+            
+            for ((i=0; i<excess_count; i++)); do
+                excess_files+=("${archives[$i]}")
+                target_excess+=("${archives[$i]}")
+                echo -e "  ${YELLOW}📌 Excess: $(basename "${archives[$i]}")${NC}"
+            done
+        fi
+        
+        for archive in "${archives[@]}"; do
             [ -z "$archive" ] && continue
+            
             target_total=$((target_total + 1))
             total_archives=$((total_archives + 1))
+            
             local archive_name=$(basename "$archive")
             local md5_file="${archive%.tar.gz}.md5"
             
@@ -150,6 +286,8 @@ verify_backups() {
                 echo -e "  ${RED}❌ $archive_name - Missing checksum file${NC}"
                 log_error "$name: $archive_name - Missing MD5 file"
                 has_errors=1
+                problem_files+=("$archive")
+                target_problems+=("$archive")
                 continue
             fi
             
@@ -166,37 +304,67 @@ verify_backups() {
                 echo -e "     Got:      $actual_hash"
                 log_error "$name: $archive_name - Hash mismatch (corrupted)"
                 has_errors=1
+                problem_files+=("$archive")
+                target_problems+=("$archive")
             fi
-        done < <(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort)
+        done
         
         if [ $target_total -gt 0 ]; then
-            echo -e "  ${BLUE}📊 Result: $target_ok/$target_total valid${NC}"
+            local status_icon="✅"
+            [ ${#target_problems[@]} -gt 0 ] && status_icon="⚠️"
+            echo -e "  ${BLUE}📊 Result: $target_ok/$target_total valid $status_icon${NC}"
         else
             echo -e "  ${BLUE}📭 No archives found${NC}"
         fi
     done
     
     echo ""
-    if [ $has_errors -eq 0 ]; then
-        echo -e "${GREEN}🎉 All backups are valid! ($ok_archives/$total_archives)${NC}"
+    
+    local all_cleanup_files=()
+    all_cleanup_files=("${problem_files[@]}" "${excess_files[@]}")
+    
+    local unique_files=()
+    declare -A seen
+    for file in "${all_cleanup_files[@]}"; do
+        if [ ! "${seen[$file]}" ]; then
+            unique_files+=("$file")
+            seen[$file]=1
+        fi
+    done
+    
+    if [ $has_errors -eq 0 ] && [ ${#excess_files[@]} -eq 0 ]; then
+        echo -e "${GREEN}🎉 All backups are valid and within limits! ($ok_archives/$total_archives)${NC}"
         log "Verification passed: $ok_archives/$total_archives valid"
     else
-        echo -e "${RED}⚠️  Integrity issues detected! ($ok_archives/$total_archives)${NC}"
-        log "Verification failed: $ok_archives/$total_archives valid"
+        if [ $has_errors -ne 0 ]; then
+            echo -e "${RED}⚠️  Corrupted backups detected!${NC}"
+        fi
+        if [ ${#excess_files[@]} -gt 0 ]; then
+            echo -e "${YELLOW}📌 Backups exceeding limit ($MAX_BACKUPS) found!${NC}"
+        fi
+        
+        if [ ${#unique_files[@]} -gt 0 ]; then
+            echo -e "\n${YELLOW}💡 Cleanup is recommended for problematic and excess files${NC}"
+            interactive_cleanup "${unique_files[@]}"
+        fi
     fi
+    
     return $has_errors
 }
 
 show_status() {
     local total_size=0
+    
     echo -e "\n${BLUE}📊 Backup Status:${NC}"
     log "Status requested"
     
     for backup_dir in "$BACKUP_ROOT"/*/; do
         [ ! -d "$backup_dir" ] && continue
+        
         local name=$(basename "$backup_dir")
         local target_size=$(du -sb "$backup_dir" 2>/dev/null | cut -f1)
         total_size=$((total_size + target_size))
+        
         echo -e "\n  ${YELLOW}📦 $name:${NC}"
         
         local source_path_file="$backup_dir/.source_path"
@@ -208,6 +376,7 @@ show_status() {
             local latest_name=$(basename "$(readlink "$latest_link")")
             local latest_date=$(stat -c %y "$latest_link" 2>/dev/null | cut -d. -f1)
             local size_hr=$(du -sh "$backup_dir" 2>/dev/null | cut -f1)
+            
             echo -e "    📅 Latest: $latest_name"
             echo -e "    🕐 Date: $latest_date"
             echo -e "    💾 Size: $size_hr"
@@ -217,6 +386,7 @@ show_status() {
                 if [ -f "$fingerprint_file" ]; then
                     local current_fingerprint=$(get_dir_fingerprint "$source_path")
                     local saved_fingerprint=$(cat "$fingerprint_file")
+                    
                     if [ "$current_fingerprint" = "$saved_fingerprint" ]; then
                         echo -e "    ${GREEN}✅ In sync${NC}"
                     else
@@ -231,11 +401,25 @@ show_status() {
         fi
         
         local archive_count=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" 2>/dev/null | wc -l)
-        echo -e "    📑 Total archives: $archive_count"
+        local limit_status=""
+        if [ $archive_count -gt $MAX_BACKUPS ]; then
+            limit_status=" ${YELLOW}⚠️ EXCEEDS LIMIT!${NC}"
+        fi
+        echo -e "    📑 Total archives: $archive_count (max: $MAX_BACKUPS)$limit_status"
+        
+        if [ $archive_count -gt 0 ]; then
+            local oldest=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort | head -n1)
+            local newest=$(find "$backup_dir" -maxdepth 1 -name "*.tar.gz" -type f 2>/dev/null | sort | tail -n1)
+            
+            if [ -n "$oldest" ] && [ -n "$newest" ]; then
+                echo -e "    📆 Range: $(basename "$oldest" .tar.gz) — $(basename "$newest" .tar.gz)"
+            fi
+        fi
     done
     
     local total_size_hr=$(numfmt --to=iec "$total_size" 2>/dev/null || echo "$total_size bytes")
     echo -e "\n${BLUE}💾 Total backup size: $total_size_hr${NC}"
+    
     log "Status: Total size $total_size_hr"
 }
 
@@ -254,39 +438,55 @@ main() {
             show_status
             exit 0
             ;;
+        --cleanup|-c)
+            echo -e "${BLUE}🗑️  Forcing cleanup of old backups...${NC}"
+            for backup_dir in "$BACKUP_ROOT"/*/; do
+                [ ! -d "$backup_dir" ] && continue
+                local target_name=$(basename "$backup_dir")
+                cleanup_old_backups "$backup_dir" "$target_name" "$MAX_BACKUPS"
+            done
+            echo -e "${GREEN}✅ Cleanup complete${NC}"
+            exit 0
+            ;;
         --help|-h)
             cat << 'EOF'
 Usage: backup.sh [OPTION]
 
-A smart incremental backup system with change detection and integrity verification.
+A smart incremental backup system with change detection, integrity verification,
+and automatic cleanup by backup count.
 
 Options:
-  --verify, -v   Verify integrity of all backup archives
+  --verify, -v   Verify integrity of all backup archives (with interactive repair)
   --status, -s   Show backup status and sync information
+  --cleanup, -c  Force removal of old backups exceeding the limit
   --help, -h     Display this help message
 
 Without arguments: Run automatic backup (silent mode, suitable for cron)
 
 Configuration:
-  Edit BACKUP_ROOT, KEEP_DAYS, and BACKUP_TARGETS at the top of the script.
+  Edit BACKUP_ROOT, MAX_BACKUPS, and BACKUP_TARGETS at the top of the script.
 
 Examples:
   backup.sh              # Run all backups
   backup.sh --status     # Check backup status
-  backup.sh --verify     # Verify backup integrity
+  backup.sh --verify     # Verify integrity and clean up issues
+  backup.sh --cleanup    # Force cleanup of old backups
   0 2 * * * /path/to/backup.sh  # Cron: daily at 2 AM
 EOF
             exit 0
             ;;
         *)
-            log "🚀 Starting automatic backup"
+            log "🚀 Starting automatic backup (max backups: $MAX_BACKUPS)"
+            
             local success_count=0
             local total_count=${#BACKUP_TARGETS[@]}
+            
             for target_name in "${!BACKUP_TARGETS[@]}"; do
                 if backup_target "$target_name" "${BACKUP_TARGETS[$target_name]}"; then
                     success_count=$((success_count + 1))
                 fi
             done
+            
             log "✅ Backup complete: $success_count/$total_count targets processed"
             ;;
     esac
